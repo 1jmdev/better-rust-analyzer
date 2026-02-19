@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::{Duration, sleep};
 
 type ClientId = u64;
 
@@ -17,6 +18,7 @@ type ClientId = u64;
 struct Config {
     socket: PathBuf,
     rust_analyzer: String,
+    autostart: bool,
 }
 
 #[derive(Debug)]
@@ -80,35 +82,43 @@ async fn main() -> Result<()> {
     let mode = parse_args()?;
     match mode {
         Mode::Daemon(config) => run_daemon(config).await,
-        Mode::Client(_) => bail!("client mode is not implemented yet"),
+        Mode::Client(config) => run_client(config).await,
     }
 }
 
 fn parse_args() -> Result<Mode> {
-    let mut args = env::args().skip(1);
-    let mode = args.next().unwrap_or_else(|| "client".to_string());
+    let mut raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut mode = "client".to_string();
+
+    if let Some(first) = raw_args.first()
+        && !first.starts_with('-')
+    {
+        mode = first.clone();
+        raw_args.remove(0);
+    }
 
     let mut socket = default_socket_path();
     let mut rust_analyzer = "rust-analyzer".to_string();
+    let mut autostart = true;
 
-    let rest: Vec<String> = args.collect();
     let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
             "--socket" => {
                 i += 1;
-                let value = rest
+                let value = raw_args
                     .get(i)
                     .ok_or_else(|| anyhow!("missing value for --socket"))?;
                 socket = PathBuf::from(value);
             }
             "--rust-analyzer" => {
                 i += 1;
-                let value = rest
+                let value = raw_args
                     .get(i)
                     .ok_or_else(|| anyhow!("missing value for --rust-analyzer"))?;
                 rust_analyzer = value.clone();
             }
+            "--no-autostart" => autostart = false,
             other => bail!("unknown argument: {other}"),
         }
         i += 1;
@@ -117,6 +127,7 @@ fn parse_args() -> Result<Mode> {
     let config = Config {
         socket,
         rust_analyzer,
+        autostart,
     };
 
     match mode.as_str() {
@@ -203,6 +214,97 @@ async fn run_daemon(config: Config) -> Result<()> {
             }
         });
     }
+}
+
+async fn run_client(config: Config) -> Result<()> {
+    let stream = connect_client(&config).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut socket_reader = BufReader::new(read_half);
+
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+    let mut stdin_reader = BufReader::new(stdin);
+    let mut stdout_writer = stdout;
+
+    let mut to_socket = tokio::spawn(async move {
+        loop {
+            let payload = match read_message(&mut stdin_reader).await {
+                Ok(Some(payload)) => payload,
+                Ok(None) => break,
+                Err(error) => return Err(error),
+            };
+            write_message(&mut write_half, &payload).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
+    let mut from_socket = tokio::spawn(async move {
+        loop {
+            let payload = match read_message(&mut socket_reader).await {
+                Ok(Some(payload)) => payload,
+                Ok(None) => break,
+                Err(error) => return Err(error),
+            };
+            write_message(&mut stdout_writer, &payload).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
+    tokio::select! {
+        result = &mut to_socket => {
+            from_socket.abort();
+            result.context("client writer task failed")??;
+        }
+        result = &mut from_socket => {
+            to_socket.abort();
+            result.context("client reader task failed")??;
+        }
+    }
+
+    Ok(())
+}
+
+async fn connect_client(config: &Config) -> Result<UnixStream> {
+    if let Ok(stream) = UnixStream::connect(&config.socket).await {
+        return Ok(stream);
+    }
+
+    if !config.autostart {
+        bail!(
+            "failed to connect to daemon at {}, and autostart is disabled",
+            config.socket.display()
+        );
+    }
+
+    start_daemon_process(config)?;
+
+    for _ in 0..40 {
+        if let Ok(stream) = UnixStream::connect(&config.socket).await {
+            return Ok(stream);
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    bail!(
+        "daemon did not start in time at {}",
+        config.socket.display()
+    )
+}
+
+fn start_daemon_process(config: &Config) -> Result<()> {
+    let executable = env::current_exe().context("failed to find current executable")?;
+    let _child = Command::new(executable)
+        .arg("daemon")
+        .arg("--socket")
+        .arg(config.socket.as_os_str())
+        .arg("--rust-analyzer")
+        .arg(&config.rust_analyzer)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to spawn daemon process")?;
+    Ok(())
 }
 
 async fn run_client_connection(
@@ -441,7 +543,7 @@ async fn handle_ra_message(
         .map(str::to_string);
     let has_id = object.contains_key("id");
 
-    if let Some(method_name) = method {
+    if let Some(_method_name) = method {
         if has_id {
             let target = {
                 let guard = state.lock().await;
