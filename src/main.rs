@@ -146,6 +146,12 @@ fn default_socket_path() -> PathBuf {
 
 async fn run_daemon(config: Config) -> Result<()> {
     if config.socket.exists() {
+        if UnixStream::connect(&config.socket).await.is_ok() {
+            bail!(
+                "daemon is already running at {}",
+                config.socket.display()
+            );
+        }
         std::fs::remove_file(&config.socket)
             .with_context(|| format!("failed to remove stale socket at {}", config.socket.display()))?;
     }
