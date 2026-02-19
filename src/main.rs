@@ -58,6 +58,7 @@ struct SharedState {
     next_client_request_id: i64,
     server_request_routes: HashMap<(ClientId, i64), Value>,
     shutdown_clients: HashSet<ClientId>,
+    known_workspace_uris: HashSet<String>,
 }
 
 impl SharedState {
@@ -73,6 +74,7 @@ impl SharedState {
             next_client_request_id: 1,
             server_request_routes: HashMap::new(),
             shutdown_clients: HashSet::new(),
+            known_workspace_uris: HashSet::new(),
         }
     }
 }
@@ -495,6 +497,7 @@ async fn handle_initialize_request(
     state: &Arc<Mutex<SharedState>>,
     ra_tx: &mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<()> {
+    let requested_workspaces = extract_workspace_folders(&message);
     let object = message
         .as_object_mut()
         .ok_or_else(|| anyhow!("expected object message"))?;
@@ -505,6 +508,7 @@ async fn handle_initialize_request(
 
     let mut maybe_forward_id = None;
     let mut immediate_reply = None;
+    let mut workspaces_to_add = Vec::new();
 
     {
         let mut guard = state.lock().await;
@@ -527,6 +531,11 @@ async fn handle_initialize_request(
                     kind: PendingRequestKind::Initialize,
                 },
             );
+            for folder in &requested_workspaces {
+                if let Some(uri) = folder.get("uri").and_then(Value::as_str) {
+                    guard.known_workspace_uris.insert(uri.to_string());
+                }
+            }
             maybe_forward_id = Some(proxy_id);
         } else if let Some(result) = guard.initialize_result.clone() {
             immediate_reply = Some(json!({
@@ -534,12 +543,36 @@ async fn handle_initialize_request(
                 "id": request_id,
                 "result": result,
             }));
+            for folder in &requested_workspaces {
+                if let Some(uri) = folder.get("uri").and_then(Value::as_str)
+                    && !guard.known_workspace_uris.contains(uri)
+                {
+                    guard.known_workspace_uris.insert(uri.to_string());
+                    workspaces_to_add.push(folder.clone());
+                }
+            }
             if let Some(client) = guard.clients.get_mut(&client_id) {
                 client.initialized = true;
             }
         } else {
             guard.initialize_waiters.push((client_id, request_id));
         }
+    }
+
+    if !workspaces_to_add.is_empty() {
+        forward_to_ra(
+            ra_tx,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeWorkspaceFolders",
+                "params": {
+                    "event": {
+                        "added": workspaces_to_add,
+                        "removed": [],
+                    }
+                }
+            }),
+        )?;
     }
 
     if let Some(reply) = immediate_reply {
@@ -553,6 +586,61 @@ async fn handle_initialize_request(
     }
 
     Ok(())
+}
+
+fn extract_workspace_folders(message: &Value) -> Vec<Value> {
+    let params = message.get("params").and_then(Value::as_object);
+    let Some(params) = params else {
+        return Vec::new();
+    };
+
+    if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
+        return folders
+            .iter()
+            .filter_map(|folder| {
+                let uri = folder.get("uri")?.as_str()?;
+                let name = folder
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| workspace_name_from_uri(uri));
+                Some(json!({"uri": uri, "name": name}))
+            })
+            .collect();
+    }
+
+    if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str) {
+        return vec![json!({
+            "uri": root_uri,
+            "name": workspace_name_from_uri(root_uri),
+        })];
+    }
+
+    if let Some(root_path) = params.get("rootPath").and_then(Value::as_str) {
+        let uri = if root_path.starts_with("file://") {
+            root_path.to_string()
+        } else {
+            format!("file://{root_path}")
+        };
+        return vec![json!({
+            "uri": uri,
+            "name": workspace_name_from_path(root_path),
+        })];
+    }
+
+    Vec::new()
+}
+
+fn workspace_name_from_uri(uri: &str) -> String {
+    uri.rsplit('/').next().unwrap_or("workspace").to_string()
+}
+
+fn workspace_name_from_path(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("workspace")
+        .to_string()
 }
 
 async fn handle_ra_message(
