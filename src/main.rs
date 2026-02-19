@@ -130,7 +130,11 @@ fn parse_args() -> Result<Mode> {
                 rust_analyzer = value.clone();
             }
             "--no-autostart" => autostart = false,
-            other => bail!("unknown argument: {other}"),
+            other => {
+                if mode == "daemon" {
+                    bail!("unknown argument: {other}");
+                }
+            }
         }
         i += 1;
     }
