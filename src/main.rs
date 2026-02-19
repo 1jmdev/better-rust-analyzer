@@ -52,7 +52,7 @@ struct SharedState {
     next_client_id: ClientId,
     primary_client: Option<ClientId>,
     initialize_result: Option<Value>,
-    initialize_waiters: Vec<(ClientId, Value)>,
+    initialize_waiters: Vec<(ClientId, Value, Vec<Value>)>,
     pending_requests: HashMap<i64, PendingRequest>,
     next_proxy_request_id: i64,
     next_client_request_id: i64,
@@ -555,7 +555,9 @@ async fn handle_initialize_request(
                 client.initialized = true;
             }
         } else {
-            guard.initialize_waiters.push((client_id, request_id));
+            guard
+                .initialize_waiters
+                .push((client_id, request_id, requested_workspaces));
         }
     }
 
@@ -727,7 +729,36 @@ async fn handle_ra_message(
                     }
                     std::mem::take(&mut guard.initialize_waiters)
                 };
-                for (client_id, original_id) in waiters {
+                for (client_id, original_id, requested_workspaces) in waiters {
+                    let mut workspaces_to_add = Vec::new();
+                    {
+                        let mut guard = state.lock().await;
+                        for folder in &requested_workspaces {
+                            if let Some(uri) = folder.get("uri").and_then(Value::as_str)
+                                && !guard.known_workspace_uris.contains(uri)
+                            {
+                                guard.known_workspace_uris.insert(uri.to_string());
+                                workspaces_to_add.push(folder.clone());
+                            }
+                        }
+                    }
+
+                    if !workspaces_to_add.is_empty() {
+                        forward_to_ra(
+                            ra_tx,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "workspace/didChangeWorkspaceFolders",
+                                "params": {
+                                    "event": {
+                                        "added": workspaces_to_add,
+                                        "removed": [],
+                                    }
+                                }
+                            }),
+                        )?;
+                    }
+
                     let mut mirrored = message.clone();
                     if let Some(mirrored_obj) = mirrored.as_object_mut() {
                         mirrored_obj.insert("id".to_string(), original_id);
