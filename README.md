@@ -41,6 +41,46 @@ Optional args:
 - `--rust-analyzer /path/to/rust-analyzer`
 - `--no-autostart` (fail if daemon is not already running)
 
+
+## Guide
+
+### VS Code (rust-analyzer extension) setup
+1. Build your binary:
+cargo build --release
+2. In VS Code settings JSON (Ctrl+Shift+P -> “Preferences: Open Settings (JSON)”), set:
+```json
+{
+  "rust-analyzer.server.path": "path/to/project/target/release/rusty-optimized"
+}
+```
+3. Restart VS Code (or run “Developer: Reload Window”).
+
+
+### Make rust-analyzer command point to your proxy (for other apps too)
+Use a PATH shim (best approach), not just shell alias.
+1. Create shim:
+```bash
+mkdir -p ~/.local/bin
+cat > ~/.local/bin/rust-analyzer <<'EOF'
+#!/usr/bin/env bash
+exec path/to/project/target/release/rusty-optimized client "$@"
+EOF
+chmod +x ~/.local/bin/rust-analyzer
+```
+2. Ensure ~/.local/bin is before system paths in your shell rc (~/.bashrc / ~/.zshrc):
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+3. Reload shell:
+```bash
+source ~/.bashrc
+```
+4. Verify:
+```bash
+which rust-analyzer
+```
+It should print ~/.local/bin/rust-analyzer.
+
 ## Notes
 
 - This is Linux/Unix socket based (`tokio::net::UnixStream`).
