@@ -88,6 +88,17 @@ async fn main() -> Result<()> {
 
 fn parse_args() -> Result<Mode> {
     let mut raw_args: Vec<String> = env::args().skip(1).collect();
+
+    if raw_args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        print_help();
+        std::process::exit(0);
+    }
+
+    if raw_args.iter().any(|arg| arg == "-V" || arg == "--version") {
+        println!("rusty-optimized {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+
     let mut mode = "client".to_string();
 
     if let Some(first) = raw_args.first()
@@ -142,6 +153,13 @@ fn default_socket_path() -> PathBuf {
         return Path::new(&runtime).join("rusty-optimized.sock");
     }
     PathBuf::from("/tmp/rusty-optimized.sock")
+}
+
+fn print_help() {
+    println!(
+        "rusty-optimized {version}\n\nUSAGE:\n    rusty-optimized [client|daemon] [OPTIONS]\n\nOPTIONS:\n    --socket <PATH>              Unix socket path\n    --rust-analyzer <PATH>       rust-analyzer binary path\n    --no-autostart               Client mode: do not auto-launch daemon\n    -h, --help                   Print help\n    -V, --version                Print version",
+        version = env!("CARGO_PKG_VERSION")
+    );
 }
 
 async fn run_daemon(config: Config) -> Result<()> {
